@@ -3,9 +3,8 @@
 A wallet-aware due-diligence agent for Solana tokens, built for the
 **Superteam Long Tail Hackathon — AI Agents track (CoinGecko)**.
 
-Paste a Solana token address (or, from phase 2, connect Phantom and pick a
-token from your own holdings) and the agent produces a due-diligence memo in
-under a minute:
+Connect Phantom and pick a token from your own holdings (or paste any Solana
+token address) and the agent produces a due-diligence memo in under a minute:
 
 - **Every number is grounded** — each figure is shown with its CoinGecko
   source link and capture timestamp. Data by CoinGecko API.
@@ -58,27 +57,38 @@ Two layers, as the track requires:
 1. **Solana on-chain data drives the product** — every analysed token, pool
    and holder figure is Solana on-chain data served by CoinGecko
    (`network=solana`).
-2. **Wallet connection** — the page connects to Phantom (phase 1: injected
-   provider preview). Phase 2 wires `@solana/wallet-adapter`, reads the
-   connected wallet's SPL token holdings, and lets the user run diligence on
-   each held token in one click.
+2. **Wallet connection** — `@solana/wallet-adapter` with the Phantom
+   adapter. Once connected, the page reads the wallet's SPL token holdings
+   (classic Token + Token-2022 programs) straight from the chain via
+   `getParsedTokenAccountsByOwner`, shows them as the default view, and each
+   holding has a one-click "Due diligence" button into the report pipeline.
+3. **On-chain security marks** — in live mode the server reads the token's
+   mint account via public Solana RPC (`src/lib/chain.ts`) and feeds the
+   real mint/freeze authority status into the risk engine, so those two
+   checks are no longer "unknown". Fixture mode keeps its snapshot values.
 
 ## Project layout
 
 ```
 src/lib/types.ts      Dossier types — every section carries provenance
 src/lib/coingecko.ts  Data layer (live API ⇄ fixture switch)
+src/lib/chain.ts      Server-side mint/freeze authority lookup via Solana RPC
+src/lib/holdings.ts   Client-side wallet holdings reader (token accounts)
 src/lib/fixture.ts    JUP real-data snapshot (2026-12-03)
 src/lib/risk.ts       Deterministic risk engine + memo builder
+src/components/       Wallet-adapter provider stack (Phantom)
 src/app/api/report/   Route handler: address → dossier + risk + memo (key stays server-side)
-src/app/page.tsx      Report UI
+src/app/page.tsx      Report UI (holdings-first when a wallet is connected)
+scripts/smoke.mjs     Phase-2 smoke test against the public RPC (no key)
 ```
 
 ## Status / roadmap
 
-Phase 1 (this commit): project skeleton, switchable data layer, risk engine,
-report page, fixture pipeline — `npm run build` green.
-Phase 2: wallet-adapter + holdings, LLM narration layer, live comparables,
-deployment, demo video.
+Phase 1: project skeleton, switchable data layer, risk engine, report page,
+fixture pipeline — `npm run build` green.
+Phase 2 (this commit): wallet-adapter (Phantom) + holdings-first report
+page, on-chain mint/freeze authority in live mode — build + lint green,
+smoke-tested against the public RPC (`node scripts/smoke.mjs`).
+Phase 3: LLM narration layer, live comparables, deployment, demo video.
 
 Not financial advice.

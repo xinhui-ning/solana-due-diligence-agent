@@ -1,5 +1,6 @@
 import type { TokenDossier } from "./types";
 import { FIXTURE_ADDRESS, jupFixture } from "./fixture";
+import { explorerAddressUrl, getTokenAuthorities } from "./chain";
 
 // ---------------------------------------------------------------------------
 // CoinGecko data layer (server-side only — never import from client code).
@@ -117,10 +118,13 @@ async function liveDossier(address: string): Promise<TokenDossier> {
   const attrs = infoRaw?.data?.attributes ?? {};
   const coingeckoId: string | null = attrs.coingecko_coin_id ?? null;
 
-  const [poolsRaw, holders, history] = await Promise.all([
+  const [poolsRaw, holders, history, authorities] = await Promise.all([
     getTokenPools(address).catch(() => null) as Promise<any>,
     getTopHolders(address),
     coingeckoId ? getPriceHistory(coingeckoId).catch(() => []) : Promise.resolve([]),
+    // On-chain authority check via public Solana RPC (phase 2): makes the
+    // mint/freeze risk checks real in live mode. Failure → nulls (unknown).
+    getTokenAuthorities(address),
   ]);
 
   const pools = (poolsRaw?.data ?? []).map((p: any) => ({
@@ -169,10 +173,11 @@ async function liveDossier(address: string): Promise<TokenDossier> {
     },
     holders,
     security: {
-      // Authority status is not part of the standard token-info payload;
-      // left unknown (null) until the dedicated security source is wired.
-      mintAuthorityRevoked: null,
-      freezeAuthorityRevoked: null,
+      // From the mint account itself, read via public Solana RPC
+      // (lib/chain.ts). Metadata mutability is not exposed by the mint
+      // account, so it stays unknown rather than guessed.
+      mintAuthorityRevoked: authorities.mintAuthorityRevoked,
+      freezeAuthorityRevoked: authorities.freezeAuthorityRevoked,
       metadataMutable: null,
     },
     // Live comparables are assembled in a later phase; fixture comparables
@@ -183,7 +188,14 @@ async function liveDossier(address: string): Promise<TokenDossier> {
       market: prov("CoinGecko Onchain API — Token Info / Market Chart"),
       liquidity: prov("CoinGecko Onchain API — Token Pools"),
       holders: prov("CoinGecko Onchain API — Holders (best effort by plan)"),
-      security: prov("Not provided by CoinGecko token info — unknown"),
+      security:
+        authorities.mintAuthorityRevoked != null || authorities.freezeAuthorityRevoked != null
+          ? {
+              label: "Solana RPC — mint account (mint/freeze authority)",
+              url: explorerAddressUrl(address),
+              asOf: now,
+            }
+          : prov("Mint/freeze authority lookup failed — unknown"),
       comparables: prov("Comparables not yet wired in live mode"),
     },
   };

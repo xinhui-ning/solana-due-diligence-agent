@@ -1,8 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { useConnection, useWallet } from "@solana/wallet-adapter-react";
+import { WalletMultiButton } from "@solana/wallet-adapter-react-ui";
 import type { TokenDossier } from "@/lib/types";
 import type { RiskResult } from "@/lib/risk";
+import { fetchHoldings, type TokenHolding } from "@/lib/holdings";
 
 const SAMPLE = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
 
@@ -60,8 +63,48 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [report, setReport] = useState<ReportResponse | null>(null);
-  const [wallet, setWallet] = useState<string | null>(null);
-  const [walletNote, setWalletNote] = useState<string | null>(null);
+  const { connection } = useConnection();
+  const { publicKey, connected } = useWallet();
+  // Holdings are stored tagged with the wallet they belong to, so switching
+  // or disconnecting wallets never shows stale rows: the derived values
+  // below only surface state whose tag matches the current wallet, and
+  // "loading" is simply "connected but no result for this wallet yet".
+  const [holdingsState, setHoldingsState] = useState<{
+    wallet: string;
+    holdings: TokenHolding[] | null;
+    error: string | null;
+  } | null>(null);
+
+  // Holdings mode: once a wallet connects, load its SPL token holdings from
+  // the chain (public RPC via the wallet-adapter connection) and show them
+  // as the default view. Paste-an-address below stays available either way.
+  useEffect(() => {
+    if (!connected || !publicKey) return;
+    const wallet = publicKey.toString();
+    let cancelled = false;
+    fetchHoldings(connection, publicKey)
+      .then((h) => {
+        if (!cancelled) setHoldingsState({ wallet, holdings: h, error: null });
+      })
+      .catch((e) => {
+        if (!cancelled)
+          setHoldingsState({
+            wallet,
+            holdings: null,
+            error: e instanceof Error ? e.message : "Failed to read holdings",
+          });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [connected, publicKey, connection]);
+
+  const walletStr = publicKey?.toString() ?? null;
+  const holdings =
+    holdingsState && holdingsState.wallet === walletStr ? holdingsState.holdings : null;
+  const holdingsError =
+    holdingsState && holdingsState.wallet === walletStr ? holdingsState.error : null;
+  const holdingsLoading = connected && holdingsState?.wallet !== walletStr;
 
   async function runReport(addr: string) {
     setLoading(true);
@@ -76,36 +119,6 @@ export default function Home() {
       setError(e instanceof Error ? e.message : "Unknown error");
     } finally {
       setLoading(false);
-    }
-  }
-
-  // Phase-1 wallet placeholder: uses the injected Phantom provider directly
-  // when present (no adapter dependency yet — full @solana/wallet-adapter
-  // integration and reading the wallet's token holdings land in phase 2).
-  async function connectWallet() {
-    setWalletNote(null);
-    const provider = (
-      window as unknown as {
-        solana?: {
-          isPhantom?: boolean;
-          connect(): Promise<{ publicKey: { toString(): string } }>;
-        };
-      }
-    ).solana;
-    if (provider?.isPhantom) {
-      try {
-        const resp = await provider.connect();
-        setWallet(resp.publicKey.toString());
-        setWalletNote(
-          "Wallet connected. Reading its token holdings arrives in phase 2 — paste a token address for now.",
-        );
-      } catch {
-        setWalletNote("Wallet connection was rejected.");
-      }
-    } else {
-      setWalletNote(
-        "Phantom not detected in this browser. You can still paste any Solana token address below.",
-      );
     }
   }
 
@@ -126,14 +139,74 @@ export default function Home() {
         </header>
 
         <div className="mb-4 flex flex-wrap items-center gap-3">
-          <button
-            onClick={connectWallet}
-            className="rounded-lg bg-violet-600 px-4 py-2 text-sm font-medium text-white hover:bg-violet-500"
-          >
-            {wallet ? `Connected: ${wallet.slice(0, 4)}…${wallet.slice(-4)}` : "Connect Phantom (preview)"}
-          </button>
-          {walletNote && <span className="text-sm text-zinc-500">{walletNote}</span>}
+          <WalletMultiButton />
+          {connected && publicKey && (
+            <span className="text-sm text-zinc-500">
+              {publicKey.toString().slice(0, 4)}…{publicKey.toString().slice(-4)} — holdings
+              below are read live from the chain.
+            </span>
+          )}
         </div>
+
+        {connected && (
+          <section className="mb-6 rounded-xl border border-zinc-200 bg-white p-5 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
+            <h2 className="mb-3 text-base font-semibold">Your holdings</h2>
+            {holdingsLoading && <p className="text-sm text-zinc-500">Reading token accounts…</p>}
+            {holdingsError && (
+              <p className="text-sm text-red-600">Could not read holdings: {holdingsError}</p>
+            )}
+            {holdings && holdings.length === 0 && (
+              <p className="text-sm text-zinc-500">
+                No SPL token balances found for this wallet.
+              </p>
+            )}
+            {holdings && holdings.length > 0 && (
+              <table className="w-full text-left text-sm">
+                <thead>
+                  <tr className="text-zinc-500">
+                    <th className="py-1">Token (mint)</th>
+                    <th>Balance</th>
+                    <th>Program</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {holdings.map((h) => (
+                    <tr
+                      key={h.tokenAccount}
+                      className="border-t border-zinc-100 dark:border-zinc-800"
+                    >
+                      <td className="py-1.5 font-mono text-xs">
+                        {h.mint.slice(0, 8)}…{h.mint.slice(-6)}
+                      </td>
+                      <td className="font-mono">
+                        {h.uiAmount.toLocaleString(undefined, { maximumFractionDigits: 6 })}
+                      </td>
+                      <td className="text-xs text-zinc-500">{h.program}</td>
+                      <td className="text-right">
+                        <button
+                          onClick={() => {
+                            setAddress(h.mint);
+                            runReport(h.mint);
+                          }}
+                          disabled={loading}
+                          className="rounded-lg bg-violet-600 px-3 py-1 text-xs font-medium text-white hover:bg-violet-500 disabled:opacity-50"
+                        >
+                          Due diligence
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            <p className="mt-3 text-xs text-zinc-500">
+              Balances come from the wallet&apos;s parsed token accounts via Solana RPC. In
+              fixture mode (no API key configured) only the bundled JUP snapshot can be
+              researched — other mints will return an explicit fixture-mode error.
+            </p>
+          </section>
+        )}
 
         <form
           className="flex flex-col gap-3 sm:flex-row"
@@ -225,7 +298,7 @@ export default function Home() {
               </div>
               <p className="mt-3 text-xs text-zinc-500">
                 Narrative generated deterministically from the sourced figures above. The LLM
-                narration layer (phase 2) may rephrase this text but cannot change any figure.
+                narration layer (phase 3) may rephrase this text but cannot change any figure.
               </p>
             </Card>
 
@@ -303,6 +376,7 @@ export default function Home() {
                 />
               </dl>
               <Source {...d.provenance.holders} />
+              <Source {...d.provenance.security} />
             </Card>
 
             {d.comparables.length > 0 && (
