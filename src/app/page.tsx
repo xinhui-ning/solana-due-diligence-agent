@@ -1,11 +1,17 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
 import { WalletMultiButton } from "@solana/wallet-adapter-react-ui";
 import type { TokenDossier } from "@/lib/types";
 import type { RiskResult } from "@/lib/risk";
-import { fetchHoldings, type TokenHolding } from "@/lib/holdings";
+import {
+  fetchHoldings,
+  resolveHoldingNames,
+  type TokenHolding,
+  type TokenNameInfo,
+} from "@/lib/holdings";
+import { shortMint } from "@/lib/tokenNames";
 
 const SAMPLE = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
 
@@ -106,6 +112,41 @@ export default function Home() {
     holdingsState && holdingsState.wallet === walletStr ? holdingsState.error : null;
   const holdingsLoading = connected && holdingsState?.wallet !== walletStr;
 
+  // Token names for the holdings rows, resolved after the holdings load:
+  // CoinGecko's Solana token list via /api/token-names, built-in majors as
+  // fallback (see lib/holdings.ts). Tagged with the wallet like holdings.
+  const [namesState, setNamesState] = useState<{
+    wallet: string;
+    names: Record<string, TokenNameInfo>;
+  } | null>(null);
+  useEffect(() => {
+    if (!holdings || holdings.length === 0 || !walletStr) return;
+    let cancelled = false;
+    resolveHoldingNames(holdings.map((h) => h.mint)).then((names) => {
+      if (!cancelled) setNamesState({ wallet: walletStr, names });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [holdings, walletStr]);
+  const holdingNames =
+    namesState && namesState.wallet === walletStr ? namesState.names : {};
+
+  // Shareable report links: /?address=<mint> auto-runs the report once on
+  // load (also handy for screenshots and for judges opening a demo link).
+  const autoRan = useRef(false);
+  useEffect(() => {
+    if (autoRan.current) return;
+    autoRan.current = true;
+    const param = new URLSearchParams(window.location.search).get("address")?.trim();
+    if (param && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(param)) {
+      // Only fetch — no setState here (the report itself displays the
+      // analysed address; the input keeps its sample default).
+      runReport(param);
+    }
+    // Run-once on mount by design.
+  }, []);
+
   async function runReport(addr: string) {
     setLoading(true);
     setError(null);
@@ -164,7 +205,7 @@ export default function Home() {
               <table className="w-full text-left text-sm">
                 <thead>
                   <tr className="text-zinc-500">
-                    <th className="py-1">Token (mint)</th>
+                    <th className="py-1">Token</th>
                     <th>Balance</th>
                     <th>Program</th>
                     <th></th>
@@ -176,8 +217,20 @@ export default function Home() {
                       key={h.tokenAccount}
                       className="border-t border-zinc-100 dark:border-zinc-800"
                     >
-                      <td className="py-1.5 font-mono text-xs">
-                        {h.mint.slice(0, 8)}…{h.mint.slice(-6)}
+                      <td className="py-1.5">
+                        {holdingNames[h.mint] ? (
+                          <>
+                            <span className="font-mono text-xs font-semibold">
+                              {holdingNames[h.mint].symbol}
+                            </span>{" "}
+                            <span className="text-xs">{holdingNames[h.mint].name}</span>
+                            <span className="block font-mono text-[11px] text-zinc-400">
+                              {shortMint(h.mint)}
+                            </span>
+                          </>
+                        ) : (
+                          <span className="font-mono text-xs">{shortMint(h.mint)}</span>
+                        )}
                       </td>
                       <td className="font-mono">
                         {h.uiAmount.toLocaleString(undefined, { maximumFractionDigits: 6 })}
@@ -201,9 +254,12 @@ export default function Home() {
               </table>
             )}
             <p className="mt-3 text-xs text-zinc-500">
-              Balances come from the wallet&apos;s parsed token accounts via Solana RPC. In
-              fixture mode (no API key configured) only the bundled JUP snapshot can be
-              researched — other mints will return an explicit fixture-mode error.
+              Balances come from the wallet&apos;s parsed token accounts via Solana RPC.
+              Token names are resolved from CoinGecko&apos;s Solana token list (built-in
+              table for majors as fallback); a mint with no known name keeps its truncated
+              address. In fixture mode (no API key configured) only the bundled JUP
+              snapshot can be researched — other mints will return an explicit
+              fixture-mode error.
             </p>
           </section>
         )}

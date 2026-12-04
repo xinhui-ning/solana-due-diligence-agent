@@ -1,4 +1,4 @@
-import type { TokenDossier } from "./types";
+import type { ComparableToken, TokenDossier } from "./types";
 import { FIXTURE_ADDRESS, jupFixture } from "./fixture";
 import { explorerAddressUrl, getTokenAuthorities } from "./chain";
 
@@ -104,6 +104,90 @@ export async function getTopHolders(
   }
 }
 
+/** Coin detail: GET /coins/{id} — categories, description, platform addresses. */
+/* eslint-disable @typescript-eslint/no-explicit-any */
+async function getCoinDetail(id: string): Promise<{
+  categories: string[];
+  description: string;
+  solanaAddress: string | null;
+}> {
+  const raw = (await cgFetch(
+    `/coins/${id}?localization=false&tickers=false&market_data=false&community_data=false&developer_data=false&sparkline=false`,
+  )) as any;
+  const solanaAddress: string | null =
+    raw?.detail_platforms?.solana?.contract_address || raw?.platforms?.solana || null;
+  return {
+    categories: Array.isArray(raw?.categories) ? raw.categories.filter(Boolean) : [],
+    description: typeof raw?.description?.en === "string" ? raw.description.en : "",
+    solanaAddress,
+  };
+}
+
+// Category name → id map from GET /coins/categories (cached per process;
+// the list changes slowly and is only used to pick a comparables group).
+let categoryMapCache: Map<string, { id: string; name: string }> | null = null;
+async function getCategoryMap(): Promise<Map<string, { id: string; name: string }>> {
+  if (categoryMapCache) return categoryMapCache;
+  const raw = (await cgFetch(`/coins/categories`)) as any[];
+  const map = new Map<string, { id: string; name: string }>();
+  for (const c of raw ?? []) {
+    if (c?.id && c?.name) map.set(String(c.name).toLowerCase(), { id: c.id, name: c.name });
+  }
+  categoryMapCache = map;
+  return map;
+}
+
+/**
+ * Live comparables: the top tokens (by market cap) in the token's own
+ * CoinGecko category — falling back to the Solana Ecosystem category —
+ * fetched live via /coins/markets. Only tokens with a Solana mint address
+ * are kept. Holder concentration and pool liquidity are NOT available for
+ * comparables from these endpoints, so they stay null (unknown) rather
+ * than borrowing fixture numbers. Throws on API failure; caller degrades
+ * to an empty table.
+ */
+async function getLiveComparables(
+  selfId: string,
+  selfAddress: string,
+  categories: string[],
+): Promise<{ tokens: ComparableToken[]; categoryId: string; categoryName: string }> {
+  const map = await getCategoryMap();
+  let chosen = { id: "solana-ecosystem", name: "Solana Ecosystem" };
+  for (const name of categories) {
+    const hit = map.get(name.toLowerCase());
+    if (hit) {
+      chosen = hit;
+      break;
+    }
+  }
+  const markets = (await cgFetch(
+    `/coins/markets?vs_currency=usd&category=${encodeURIComponent(chosen.id)}&order=market_cap_desc&per_page=10&page=1&price_change_percentage=24h`,
+  )) as any[];
+  const tokens: ComparableToken[] = [];
+  for (const m of markets ?? []) {
+    if (tokens.length >= 5) break;
+    if (!m?.id || m.id === selfId) continue;
+    let address: string | null = null;
+    try {
+      address = (await getCoinDetail(m.id)).solanaAddress;
+    } catch {
+      address = null;
+    }
+    if (!address || address === selfAddress) continue;
+    tokens.push({
+      symbol: String(m.symbol ?? "?").toUpperCase(),
+      name: m.name ?? "Unknown token",
+      address,
+      priceUsd: num(m.current_price),
+      marketCapUsd: num(m.market_cap),
+      priceChange24hPct: num(m.price_change_percentage_24h),
+      top10HolderPct: null,
+      totalLiquidityUsd: null,
+    });
+  }
+  return { tokens, categoryId: chosen.id, categoryName: chosen.name };
+}
+
 // --- Dossier assembly -------------------------------------------------------
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -143,6 +227,35 @@ async function liveDossier(address: string): Promise<TokenDossier> {
     : `https://www.geckoterminal.com/solana/tokens/${address}`;
   const prov = (label: string) => ({ label, url: cgUrl, asOf: now });
 
+  // Coin detail + live comparables (phase 3): categories and description
+  // come from /coins/{id}; comparables are the top live tokens in the
+  // token's own category (Solana Ecosystem fallback). Any failure degrades
+  // to empty — fixture numbers are never mixed into a live dossier.
+  let categories: string[] = [];
+  let description: string = attrs.description ?? "";
+  let comparables: ComparableToken[] = [];
+  let comparablesProv = prov("Live comparables unavailable (CoinGecko category fetch failed)");
+  if (coingeckoId) {
+    try {
+      const detail = await getCoinDetail(coingeckoId);
+      categories = detail.categories.slice(0, 6);
+      if (!description && detail.description) {
+        description = detail.description.replace(/<[^>]+>/g, "").slice(0, 300);
+      }
+      const comp = await getLiveComparables(coingeckoId, address, detail.categories);
+      comparables = comp.tokens;
+      if (comparables.length > 0) {
+        comparablesProv = {
+          label: `CoinGecko API — top coins by category "${comp.categoryName}" (live)`,
+          url: `https://www.coingecko.com/en/categories/${comp.categoryId}`,
+          asOf: now,
+        };
+      }
+    } catch {
+      // Keep empty categories/comparables; provenance above says why.
+    }
+  }
+
   return {
     mode: "live",
     fetchedAt: now,
@@ -153,8 +266,8 @@ async function liveDossier(address: string): Promise<TokenDossier> {
       address,
       decimals: num(attrs.decimals),
       coingeckoId,
-      categories: [],
-      description: attrs.description ?? "",
+      categories,
+      description,
     },
     market: {
       priceUsd: num(attrs.price_usd),
@@ -180,9 +293,10 @@ async function liveDossier(address: string): Promise<TokenDossier> {
       freezeAuthorityRevoked: authorities.freezeAuthorityRevoked,
       metadataMutable: null,
     },
-    // Live comparables are assembled in a later phase; fixture comparables
-    // are NOT reused here to avoid mixing live and snapshot numbers.
-    comparables: [],
+    // Live comparables assembled above from the token's CoinGecko
+    // category; fixture comparables are NOT reused here to avoid mixing
+    // live and snapshot numbers.
+    comparables,
     provenance: {
       identity: prov("CoinGecko Onchain API — Token Info"),
       market: prov("CoinGecko Onchain API — Token Info / Market Chart"),
@@ -196,7 +310,7 @@ async function liveDossier(address: string): Promise<TokenDossier> {
               asOf: now,
             }
           : prov("Mint/freeze authority lookup failed — unknown"),
-      comparables: prov("Comparables not yet wired in live mode"),
+      comparables: comparablesProv,
     },
   };
 }
