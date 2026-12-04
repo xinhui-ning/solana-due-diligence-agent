@@ -15,6 +15,16 @@ import { shortMint } from "@/lib/tokenNames";
 
 const SAMPLE = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
 
+const ADDRESS_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+
+// The ?address= param of a shareable report link, when it holds a valid
+// base58 mint; null during prerender and when the param is absent/invalid.
+function linkedAddress(): string | null {
+  if (typeof window === "undefined") return null;
+  const param = new URLSearchParams(window.location.search).get("address")?.trim();
+  return param && ADDRESS_RE.test(param) ? param : null;
+}
+
 interface ReportResponse {
   dossier: TokenDossier;
   risk: RiskResult;
@@ -65,7 +75,8 @@ function Card({ title, children }: { title: string; children: React.ReactNode })
 }
 
 export default function Home() {
-  const [address, setAddress] = useState(SAMPLE);
+  // Initial input value: the share-link address when present, else the sample.
+  const [address, setAddress] = useState(() => linkedAddress() ?? SAMPLE);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [report, setReport] = useState<ReportResponse | null>(null);
@@ -138,10 +149,10 @@ export default function Home() {
   useEffect(() => {
     if (autoRan.current) return;
     autoRan.current = true;
-    const param = new URLSearchParams(window.location.search).get("address")?.trim();
-    if (param && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(param)) {
-      // Only fetch — no setState here (the report itself displays the
-      // analysed address; the input keeps its sample default).
+    const param = linkedAddress();
+    if (param) {
+      // The input already initialised to this address (see useState above);
+      // here we only auto-run its report once.
       runReport(param);
     }
     // Run-once on mount by design.

@@ -3,6 +3,10 @@
 A wallet-aware due-diligence agent for Solana tokens, built for the
 **Superteam Long Tail Hackathon — AI Agents track (CoinGecko)**.
 
+**Live demo:** https://solana-due-diligence-agent.vercel.app — try the
+prefilled JUP report, or open a shareable report directly:
+https://solana-due-diligence-agent.vercel.app/?address=JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN
+
 Connect Phantom and pick a token from your own holdings (or paste any Solana
 token address) and the agent produces a due-diligence memo in under a minute:
 
@@ -147,10 +151,16 @@ built-in fallback), live category comparables, shareable `?address=`
 report links, product screenshots, Vercel deployment prep — build + lint
 green, token-names route smoke-tested against the real CoinGecko list.
 
-Still to do: end-to-end test with the real Analyst API key (live field
-mapping), Vercel deployment under the owner's account, the ≤3-minute demo
-video, and the Superteam submission itself. An LLM narration layer remains
-optional future work — the memo is deterministic by design, and any future
-narration may only rephrase the engine's sourced figures.
+Phase 4: end-to-end test with the real Analyst API key passed (JUP and
+WIF live reports verified, including live category comparables; three
+live-only bugs found and fixed), and the app is deployed on Vercel under
+the owner's account (live demo link above).
+
+The ≤3-minute demo video is done (1:58, English voiceover, recorded
+against the live deployment above).
+
+Still to do: the Superteam submission itself. An LLM narration layer
+remains optional future work — the memo is deterministic by design, and
+any future narration may only rephrase the engine's sourced figures.
 
 Not financial advice.
