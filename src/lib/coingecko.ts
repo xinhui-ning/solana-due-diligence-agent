@@ -29,19 +29,43 @@ function apiKey(): string {
 }
 
 async function cgFetch(path: string): Promise<unknown> {
-  const res = await fetch(`${PRO_BASE}${path}`, {
-    headers: {
-      accept: "application/json",
-      "x-cg-pro-api-key": apiKey(),
-    },
-    // Dossiers should be fresh; do not let Next cache stale prices.
-    cache: "no-store",
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!res.ok) {
-    throw new Error(`CoinGecko API ${res.status} for ${path.split("?")[0]}`);
+  // One retry: the Onchain API occasionally answers a cold request very
+  // slowly (a ~97s first response was observed in live testing, which a
+  // single 15s attempt turned into a failed report). 30s per attempt with
+  // one retry on network errors / 429 / 5xx keeps live reports reliable
+  // without masking persistent failures.
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(`${PRO_BASE}${path}`, {
+        headers: {
+          accept: "application/json",
+          "x-cg-pro-api-key": apiKey(),
+        },
+        // Dossiers should be fresh; do not let Next cache stale prices.
+        cache: "no-store",
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!res.ok) {
+        const err = new Error(`CoinGecko API ${res.status} for ${path.split("?")[0]}`);
+        if (attempt === 0 && (res.status === 429 || res.status >= 500)) {
+          lastError = err;
+          await new Promise((r) => setTimeout(r, 750));
+          continue;
+        }
+        throw err;
+      }
+      return res.json();
+    } catch (err) {
+      lastError = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 750));
+        continue;
+      }
+      throw err;
+    }
   }
-  return res.json();
+  throw lastError instanceof Error ? lastError : new Error("CoinGecko API request failed");
 }
 
 // --- Individual endpoint wrappers (CoinGecko Onchain API, network=solana) ---
@@ -62,20 +86,42 @@ export async function getTokenPools(address: string): Promise<unknown> {
 }
 
 /**
- * Price history: daily market chart from the coin's CoinGecko id.
+ * Price history: market chart from the coin's CoinGecko id.
  * GET /coins/{id}/market_chart — needs the id, resolved via token info first.
+ * Also derives the coin-level 24h price change from the same series: the
+ * Onchain Token Info endpoint has no price_change_percentage attribute at
+ * all (verified live), so the change is computed from the chart point
+ * closest to 24h before the latest point — fully traceable to this data.
  */
 export async function getPriceHistory(
   coingeckoId: string,
   days = 30,
-): Promise<{ date: string; priceUsd: number }[]> {
+): Promise<{ points: { date: string; priceUsd: number }[]; change24hPct: number | null }> {
   const raw = (await cgFetch(
     `/coins/${coingeckoId}/market_chart?vs_currency=usd&days=${days}`,
   )) as { prices?: [number, number][] };
-  return (raw.prices ?? []).map(([ts, price]) => ({
+  const prices = raw.prices ?? [];
+  const points = prices.map(([ts, price]) => ({
     date: new Date(ts).toISOString().slice(0, 10),
     priceUsd: price,
   }));
+  let change24hPct: number | null = null;
+  if (prices.length >= 2) {
+    const [lastTs, lastPrice] = prices[prices.length - 1];
+    const target = lastTs - 24 * 3600 * 1000;
+    let ref: [number, number] | null = null;
+    for (let i = prices.length - 2; i >= 0; i--) {
+      if (prices[i][0] <= target) {
+        ref = prices[i];
+        break;
+      }
+      ref = prices[i];
+    }
+    if (ref && ref[1] > 0) {
+      change24hPct = (lastPrice / ref[1] - 1) * 100;
+    }
+  }
+  return { points, change24hPct };
 }
 
 /**
@@ -153,9 +199,14 @@ async function getLiveComparables(
 ): Promise<{ tokens: ComparableToken[]; categoryId: string; categoryName: string }> {
   const map = await getCategoryMap();
   let chosen = { id: "solana-ecosystem", name: "Solana Ecosystem" };
+  // Prefer the token's own topical category over the generic
+  // "Solana Ecosystem" bucket (which for a memecoin like WIF — whose
+  // category list starts with Solana Ecosystem — would otherwise return
+  // stablecoins and wrapped majors as "comparables"). The ecosystem
+  // category stays as the fallback when nothing else maps.
   for (const name of categories) {
     const hit = map.get(name.toLowerCase());
-    if (hit) {
+    if (hit && hit.id !== "solana-ecosystem") {
       chosen = hit;
       break;
     }
@@ -202,10 +253,12 @@ async function liveDossier(address: string): Promise<TokenDossier> {
   const attrs = infoRaw?.data?.attributes ?? {};
   const coingeckoId: string | null = attrs.coingecko_coin_id ?? null;
 
-  const [poolsRaw, holders, history, authorities] = await Promise.all([
+  const [poolsRaw, holders, chart, authorities] = await Promise.all([
     getTokenPools(address).catch(() => null) as Promise<any>,
     getTopHolders(address),
-    coingeckoId ? getPriceHistory(coingeckoId).catch(() => []) : Promise.resolve([]),
+    coingeckoId
+      ? getPriceHistory(coingeckoId).catch(() => ({ points: [], change24hPct: null }))
+      : Promise.resolve({ points: [], change24hPct: null }),
     // On-chain authority check via public Solana RPC (phase 2): makes the
     // mint/freeze risk checks real in live mode. Failure → nulls (unknown).
     getTokenAuthorities(address),
@@ -274,10 +327,12 @@ async function liveDossier(address: string): Promise<TokenDossier> {
       marketCapUsd: num(attrs.market_cap_usd),
       fdvUsd: num(attrs.fdv_usd),
       volume24hUsd: num(attrs.volume_usd?.h24),
-      priceChange24hPct: num(attrs.price_change_percentage?.h24),
+      // Token Info has no price_change_percentage attribute; the 24h
+      // change is derived from the market-chart series (see getPriceHistory).
+      priceChange24hPct: chart.change24hPct,
       circulatingSupply: num(attrs.circulating_supply),
       totalSupply: num(attrs.total_supply),
-      priceHistory: history,
+      priceHistory: chart.points,
     },
     liquidity: {
       totalLiquidityUsd: pools.length ? totalLiquidity : null,
