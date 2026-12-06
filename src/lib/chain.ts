@@ -68,3 +68,51 @@ export async function getTokenAuthorities(mintAddress: string): Promise<TokenAut
 export function explorerAddressUrl(address: string): string {
   return `https://explorer.solana.com/address/${address}`;
 }
+
+export interface TopHolders {
+  top1Pct: number | null;
+  top10Pct: number | null;
+  /** Holder count is not cheaply available from RPC (needs a program-accounts scan), so always null here. */
+  holdersCount: null;
+}
+
+/**
+ * Top-10 holder concentration straight from Solana RPC — the replacement
+ * for CoinGecko's holders endpoint, which returns 404 under our Analyst
+ * hackathon key (so live reports currently show "unknown" here).
+ *
+ * getTokenLargestAccounts returns the 20 largest token accounts by balance;
+ * percentages are computed against total supply from getTokenSupply. The
+ * figures are shares of the largest *token accounts* (an exchange cold
+ * wallet or a liquidity-pool account counts as one account) — the report
+ * provenance says exactly that, so a reader can re-derive the numbers from
+ * any Solana explorer. nulls on any failure (never guessed).
+ */
+export async function getTopHoldersOnChain(mintAddress: string): Promise<TopHolders> {
+  const unknown: TopHolders = { top1Pct: null, top10Pct: null, holdersCount: null };
+  let pubkey: PublicKey;
+  try {
+    pubkey = new PublicKey(mintAddress);
+  } catch {
+    return unknown;
+  }
+  try {
+    const [largest, supply] = await Promise.all([
+      connection().getTokenLargestAccounts(pubkey),
+      connection().getTokenSupply(pubkey),
+    ]);
+    const total = supply.value.uiAmount ?? 0;
+    if (total <= 0 || largest.value.length === 0) return unknown;
+    const amounts = largest.value
+      .map((a) => a.uiAmount ?? 0)
+      .sort((a, b) => b - a);
+    const top10 = amounts.slice(0, 10).reduce((s, v) => s + v, 0);
+    return {
+      top1Pct: (amounts[0] / total) * 100,
+      top10Pct: (top10 / total) * 100,
+      holdersCount: null,
+    };
+  } catch {
+    return unknown;
+  }
+}

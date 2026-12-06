@@ -1,6 +1,6 @@
 import type { ComparableToken, TokenDossier } from "./types";
 import { FIXTURE_ADDRESS, jupFixture } from "./fixture";
-import { explorerAddressUrl, getTokenAuthorities } from "./chain";
+import { explorerAddressUrl, getTokenAuthorities, getTopHoldersOnChain } from "./chain";
 
 // ---------------------------------------------------------------------------
 // CoinGecko data layer (server-side only — never import from client code).
@@ -247,15 +247,33 @@ function num(v: unknown): number | null {
   return typeof n === "number" && Number.isFinite(n) ? n : null;
 }
 
+/**
+ * Holder concentration: Solana RPC first (real top-10 share of total
+ * supply, from the largest token accounts), CoinGecko's holders endpoint
+ * as fallback — its 404 under our Analyst key is why live reports showed
+ * "unknown" here. Returns which source produced the numbers so the
+ * provenance line can say so.
+ */
+async function getHolders(address: string): Promise<{
+  holders: { top1Pct: number | null; top10Pct: number | null; holdersCount: number | null };
+  source: "rpc" | "coingecko" | "unknown";
+}> {
+  const onChain = await getTopHoldersOnChain(address);
+  if (onChain.top10Pct != null) return { holders: onChain, source: "rpc" };
+  const cg = await getTopHolders(address);
+  if (cg.top10Pct != null) return { holders: cg, source: "coingecko" };
+  return { holders: cg, source: "unknown" };
+}
+
 async function liveDossier(address: string): Promise<TokenDossier> {
   const now = new Date().toISOString();
   const infoRaw = (await getTokenInfo(address)) as any;
   const attrs = infoRaw?.data?.attributes ?? {};
   const coingeckoId: string | null = attrs.coingecko_coin_id ?? null;
 
-  const [poolsRaw, holders, chart, authorities] = await Promise.all([
+  const [poolsRaw, holdersRes, chart, authorities] = await Promise.all([
     getTokenPools(address).catch(() => null) as Promise<any>,
-    getTopHolders(address),
+    getHolders(address),
     coingeckoId
       ? getPriceHistory(coingeckoId).catch(() => ({ points: [], change24hPct: null }))
       : Promise.resolve({ points: [], change24hPct: null }),
@@ -339,7 +357,7 @@ async function liveDossier(address: string): Promise<TokenDossier> {
       poolCount: pools.length || null,
       topPools: pools.slice(0, 5),
     },
-    holders,
+    holders: holdersRes.holders,
     security: {
       // From the mint account itself, read via public Solana RPC
       // (lib/chain.ts). Metadata mutability is not exposed by the mint
@@ -356,7 +374,16 @@ async function liveDossier(address: string): Promise<TokenDossier> {
       identity: prov("CoinGecko Onchain API — Token Info"),
       market: prov("CoinGecko Onchain API — Token Info / Market Chart"),
       liquidity: prov("CoinGecko Onchain API — Token Pools"),
-      holders: prov("CoinGecko Onchain API — Holders (best effort by plan)"),
+      holders:
+        holdersRes.source === "rpc"
+          ? {
+              label: "Solana RPC — largest token accounts (top-10 share of total supply)",
+              url: explorerAddressUrl(address),
+              asOf: now,
+            }
+          : holdersRes.source === "coingecko"
+            ? prov("CoinGecko Onchain API — Holders")
+            : prov("CoinGecko Onchain API — Holders (best effort by plan)"),
       security:
         authorities.mintAuthorityRevoked != null || authorities.freezeAuthorityRevoked != null
           ? {
